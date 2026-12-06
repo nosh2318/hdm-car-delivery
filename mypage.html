@@ -268,12 +268,17 @@ const GAS_LIC_SECRET = "hdm-lic-7c3f9a21";
 const SB_ANON = "sb_publishable_aTVhlY0YD-5BBfI03ZNnsg_MzO_vsIe";
 // ★2026-10-31 免許証写真は保存前に端末で縮小（長辺1600px・JPEG70%＝1枚約0.3MB、文字は読める）。Googleドライブ容量対策。PDF・失敗時・縮小で大きくなる時は元のまま送る
 function _licShrink(file){return new Promise(function(res){var done=false,u=null;function fin(x){if(done)return;done=true;try{if(u)URL.revokeObjectURL(u);}catch(e){}res(x);}try{if(!file||!/^image\//.test(file.type||"")||/pdf/i.test(file.type||"")){fin(file);return;}setTimeout(function(){fin(file);},15000);u=URL.createObjectURL(file);var im=new Image();im.onload=function(){try{var w=im.naturalWidth||im.width,h=im.naturalHeight||im.height;if(!w||!h){fin(file);return;}var s=Math.min(1,1600/Math.max(w,h));w=Math.round(w*s);h=Math.round(h*s);var c=document.createElement("canvas");c.width=w;c.height=h;var x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,w,h);x.drawImage(im,0,0,w,h);c.toBlob(function(b){if(b&&b.size>0&&b.size<file.size)fin(b);else fin(file);},"image/jpeg",0.7);}catch(e){fin(file);}};im.onerror=function(){fin(file);};im.src=u;}catch(e){fin(file);}});}
+// ★2026-12-06 外国の免許証・国際免許：チェックした時だけ パスポート/国際免許/本国免許 の個別欄に切替（送り先・保存の形は従来どおり）
+function licFgToggle(on){ const a=document.getElementById('licFgBox'), b=document.getElementById('licNormal'); if(a)a.style.display=on?'block':'none'; if(b)b.style.display=on?'none':'block'; }
 async function uploadLicense(){
   const r = DATA && DATA.reservation; if(!r) return;
   if(RO){ alert("スタッフ確認用のため登録はできません"); return; }
   const inp = document.getElementById('licFiles');
-  const files = (inp && inp.files) ? [...inp.files] : [];
+  const fgOn = !!(document.getElementById('licFg') && document.getElementById('licFg').checked);
+  const fgF = fgOn ? [['passport','licPp'],['idp','licIdp'],['home','licHome']].map(function(x){const e=document.getElementById(x[1]); return {label:x[0], file:(e&&e.files&&e.files[0])||null};}).filter(function(x){return x.file;}) : [];
+  const files = fgOn ? fgF.map(function(x){return x.file;}) : ((inp && inp.files) ? [...inp.files] : []);
   const msg = document.getElementById('licMsg'), btn = document.getElementById('licBtn');
+  if(fgOn && !(fgF.some(function(x){return x.label==='passport';}) && fgF.some(function(x){return x.label==='idp';}))){ msg.style.color="#c00"; msg.textContent=t('lic_fg_need'); return; }
   if(!files.length){ msg.style.color="#c00"; msg.textContent="免許証の画像を選択してください"; return; }
   btn.disabled = true; btn.textContent = "送信中..."; msg.style.color="#6b7784"; msg.textContent = "送信中... 0/"+files.length;
   let ok = 0;
@@ -281,20 +286,20 @@ async function uploadLicense(){
     try{
       const _up = await _licShrink(files[i]);
       const b64 = await new Promise((res,rej)=>{ const rd=new FileReader(); rd.onload=()=>res(String(rd.result).split(',')[1]); rd.onerror=rej; rd.readAsDataURL(_up); });
-      const resp = await fetch(GAS_LIC_URL,{ method:"POST", body:JSON.stringify({ secret:GAS_LIC_SECRET, store:((DATA&&DATA.store)||"spk"), resId:r.id, custName:r.name||"", label:"front_"+(i+1), fileName:"front_"+(i+1)+"_"+Date.now()+".jpg", mime:_up.type||"image/jpeg", b64:b64 }) });
+      const resp = await fetch(GAS_LIC_URL,{ method:"POST", body:JSON.stringify({ secret:GAS_LIC_SECRET, store:((DATA&&DATA.store)||"spk"), resId:r.id, custName:r.name||"", label:(fgOn?fgF[i].label:"front_"+(i+1)), fileName:(fgOn?fgF[i].label:"front_"+(i+1))+"_"+Date.now()+".jpg", mime:_up.type||"image/jpeg", b64:b64 }) });
       const jr = await resp.json().catch(()=>({})); if(resp.ok && jr.ok) ok++;
       msg.textContent = "送信中... "+(i+1)+"/"+files.length;
     }catch(e){}
   }
   if(ok>0){
     // 既存の登録枚数を読み、追加分を積み上げ（別セッションで運転者を追加しても枚数が減らない）
-    let prev=0; try{ const pr=await fetch(SB_BASE+"/rest/v1/license_uploads?reservation_id=eq."+encodeURIComponent(r.id)+"&select=cnt",{headers:{apikey:SB_ANON,Authorization:"Bearer "+SB_ANON}}); const pj=await pr.json().catch(()=>[]); prev=(pj&&pj[0]&&+pj[0].cnt)||0; }catch(e){}
+    let prev=0, prevD=0; try{ const pr=await fetch(SB_BASE+"/rest/v1/license_uploads?reservation_id=eq."+encodeURIComponent(r.id)+"&select=cnt"+(fgOn?",drivers":""),{headers:{apikey:SB_ANON,Authorization:"Bearer "+SB_ANON}}); const pj=await pr.json().catch(()=>[]); prev=(pj&&pj[0]&&+pj[0].cnt)||0; prevD=(pj&&pj[0]&&+pj[0].drivers)||0; }catch(e){}
     const total=prev+ok;
-    try{ await fetch(SB_BASE+"/rest/v1/license_uploads?on_conflict=reservation_id",{ method:"POST", headers:{ apikey:SB_ANON, Authorization:"Bearer "+SB_ANON, "Content-Type":"application/json", Prefer:"resolution=merge-duplicates,return=minimal" }, body:JSON.stringify({ reservation_id:r.id, store:((DATA&&DATA.store)||"spk"), cnt:total, drivers:total, last_at:new Date().toISOString() }) }); }catch(e){}
+    try{ await fetch(SB_BASE+"/rest/v1/license_uploads?on_conflict=reservation_id",{ method:"POST", headers:{ apikey:SB_ANON, Authorization:"Bearer "+SB_ANON, "Content-Type":"application/json", Prefer:"resolution=merge-duplicates,return=minimal" }, body:JSON.stringify({ reservation_id:r.id, store:((DATA&&DATA.store)||"spk"), cnt:total, drivers:(fgOn?prevD+1:total), last_at:new Date().toISOString() }) }); }catch(e){}
     // 登録済み表示を出しつつ、入力欄は残す＝別の運転者を続けて追加できる（追加不可バグの根治）
     const dn=document.getElementById('licDone');
     if(dn){ dn.style.display="block"; dn.innerHTML=t('lic_registered')+' <span style="font-weight:700">（'+total+'枚）</span><div style="font-weight:600;font-size:12px;margin-top:3px;color:#166534">'+t('lic_readd')+'</div>'; }
-    if(inp) inp.value="";
+    if(inp) inp.value=""; ["licPp","licIdp","licHome"].forEach(function(k){const e=document.getElementById(k); if(e)e.value="";});
     btn.disabled=false; btn.textContent=t('lic_upload'); msg.style.color="#0a7d34"; msg.textContent=ok+"件を登録しました。追加の運転者があれば続けて登録できます。";
   }else{
     btn.disabled=false; btn.textContent=t('lic_upload'); msg.style.color="#c00"; msg.textContent="送信に失敗しました。通信環境をご確認のうえ再度お試しください。";
@@ -529,6 +534,12 @@ const TX={
  lic_title:{ja:"免許証アップロード",en:"Driver's License Upload",zh:"駕照上傳",ko:"면허증 업로드"},
  lic_desc:{ja:"ご出発をスムーズにするため、運転される方の運転免許証（表面）を事前にアップロードください。外国のお客様はパスポート＋国外運転免許証をお願いします。",en:"To speed up your pickup, please upload the driver's license (front) of the person driving. International customers: passport + international driving permit.",zh:"為使交車更順暢，請事先上傳駕駛人的駕照（正面）。外國旅客請上傳護照＋國際駕照。",ko:"원활한 출발을 위해 운전자의 운전면허증(앞면)을 미리 업로드해 주세요. 해외 고객은 여권＋국제운전면허증을 부탁드립니다."},
  lic_front:{ja:"表面（必須）",en:"Front (required)",zh:"正面（必填）",ko:"앞면 (필수)"},
+ lic_fg:{ja:"外国の免許証・国際免許をお持ちの方",en:"I have a foreign license / international permit",zh:"持外國駕照・國際駕照",ko:"외국 면허증・국제면허를 가지고 있습니다"},
+ lic_fg_pp:{ja:"パスポート（必須）",en:"Passport (required)",zh:"護照（必填）",ko:"여권 (필수)"},
+ lic_fg_idp:{ja:"国際免許証・日本語の翻訳文（必須）",en:"International permit / Japanese translation (required)",zh:"國際駕照／日文翻譯文（必填）",ko:"국제운전면허증·일본어 번역문 (필수)"},
+ lic_fg_home:{ja:"本国の免許証（任意）",en:"Home-country license (optional)",zh:"本國駕照（選填）",ko:"본국 면허증 (선택)"},
+ lic_fg_hint:{ja:"パスポートと国際免許証（日本語の翻訳文でも可）が必要です。",en:"A passport and an international driving permit (or an official Japanese translation) are required.",zh:"需要護照與國際駕照（日文官方翻譯文亦可）。",ko:"여권과 국제운전면허증(일본어 공식 번역문도 가능)이 필요합니다."},
+ lic_fg_need:{ja:"パスポートと国際免許の両方を選んでください",en:"Please select both your passport and international permit",zh:"請選擇護照與國際駕照兩者",ko:"여권과 국제면허증을 모두 선택해 주세요"},
  lic_back:{ja:"裏面（任意）",en:"Back (optional)",zh:"背面（選填）",ko:"뒷면 (선택)"},
  lic_choose:{ja:"📷 画像を選ぶ／撮影",en:"📷 Choose / Take photo",zh:"📷 選擇／拍照",ko:"📷 이미지 선택／촬영"},
  lic_change:{ja:"変更",en:"Change",zh:"變更",ko:"변경"},
@@ -941,8 +952,17 @@ function render(){
     <div class="note" style="margin:0 0 10px">${t('lic_desc')}</div>
     <div id="licDone" style="display:none;color:#0a7d34;font-weight:800;margin-bottom:10px">${t('lic_registered')}</div>
     <div id="licBox">
+      <label style="display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:14px;font-weight:800;cursor:pointer;line-height:1.4"><input type="checkbox" id="licFg" onchange="licFgToggle(this.checked)" style="width:20px;height:20px;flex-shrink:0">${t('lic_fg')}</label>
+      <div id="licFgBox" style="display:none">
+        <div class="note" style="font-size:12px;margin-bottom:8px">${t('lic_fg_hint')}</div>
+        <div style="font-size:13px;font-weight:700;margin-bottom:3px">${t('lic_fg_pp')}</div><input id="licPp" type="file" accept="image/*" style="width:100%;font-size:15px;margin-bottom:8px">
+        <div style="font-size:13px;font-weight:700;margin-bottom:3px">${t('lic_fg_idp')}</div><input id="licIdp" type="file" accept="image/*" style="width:100%;font-size:15px;margin-bottom:8px">
+        <div style="font-size:13px;font-weight:700;margin-bottom:3px">${t('lic_fg_home')}</div><input id="licHome" type="file" accept="image/*" style="width:100%;font-size:15px;margin-bottom:6px">
+      </div>
+      <div id="licNormal">
       <input id="licFiles" type="file" accept="image/*" multiple capture="environment" style="width:100%;font-size:15px;margin-bottom:6px">
       <div class="note" style="font-size:12px;color:var(--sub)">運転者が複数の場合は、全員分の表面を選択してください。</div>
+      </div>
       <button class="bigbtn" id="licBtn" ${RO?'disabled':''} onclick="uploadLicense()">${t('lic_upload')}</button>
       <div id="licMsg" style="margin-top:8px;font-size:13px"></div>
     </div>
