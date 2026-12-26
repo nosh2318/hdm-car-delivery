@@ -61,7 +61,7 @@ async function notifySlack(text: string) {
   try { await fetch("https://slack.com/api/chat.postMessage", { method: "POST", headers: { "content-type": "application/json; charset=utf-8", Authorization: `Bearer ${SLACK_TOKEN}` }, body: JSON.stringify({ channel: SLACK_CH, text }) }); } catch (_) {}
 }
 
-// ★2026-12-26 nosh「再発防止」：済みの印があるのに、Squareに完了した入金が見つからない予約を1日1回（日本時間9時台）探す。
+// ★2026-12-26 nosh「再発防止」：済みの印があるのに、Squareに完了した入金が見つからない予約を探す（{audit:true} で呼んだ時だけ。毎時の実行では動かない）。
 //   対象はまだ返却前のじゃらん決済。見つけたら「経理の確認待ち」ページの表 acct_review_items に1件ずつ載せるだけ（印は変えない・お客様への連絡もしない）。
 //   後から入金を確かめられた分は自動で片付ける。照会に失敗した時は「入金なし」と決めつけず、確認できなかったことを1件載せる。
 const BY_HAND = /現金|現地決済完了|振込|手動決済|手動(で)?paid化/; // スタッフが受け取りを記録した分
@@ -186,7 +186,7 @@ Deno.serve(async (req) => {
     await notifySlack(`⚠️ *決済 消し込み漏れを是正（webhook見逃し検知）* ${fixed.length}件\n${fixed.slice(0, 20).join("\n")}\n→ DBをpaid化しました（誤催促を防止）。webhookの疎通を確認してください。`);
   }
   let audit: unknown = null;
-  if (p.audit || new Date().getUTCHours() === 0) {
+  if (p.audit) {
     try { audit = await auditPaid(!dry); } catch (e) { console.error("[paid-audit]", String(e)); }
   }
   console.log(`[reconcile] checked=${checked} fixed=${fixed.length} sqErr=${sqErr}${sqErr ? `(${sqLast})` : ""}`);
