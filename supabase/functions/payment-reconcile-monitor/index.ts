@@ -61,6 +61,96 @@ async function notifySlack(text: string) {
   try { await fetch("https://slack.com/api/chat.postMessage", { method: "POST", headers: { "content-type": "application/json; charset=utf-8", Authorization: `Bearer ${SLACK_TOKEN}` }, body: JSON.stringify({ channel: SLACK_CH, text }) }); } catch (_) {}
 }
 
+// ★2026-12-26 nosh「再発防止」：済みの印があるのに、Squareに完了した入金が見つからない予約を1日1回（日本時間9時台）探す。
+//   対象はまだ返却前のじゃらん決済。見つけたら「経理の確認待ち」ページの表 acct_review_items に1件ずつ載せるだけ（印は変えない・お客様への連絡もしない）。
+//   後から入金を確かめられた分は自動で片付ける。照会に失敗した時は「入金なし」と決めつけず、確認できなかったことを1件載せる。
+const BY_HAND = /現金|現地決済完了|振込|手動決済|手動(で)?paid化/; // スタッフが受け取りを記録した分
+const AUDIT_REF = "issue:paid-check-";
+async function sqJson(path: string, body?: unknown): Promise<any> {
+  const r = await fetch(`https://connect.squareup.com/v2/${path}`, { method: body ? "POST" : "GET", headers: { Authorization: `Bearer ${SQ}`, "content-type": "application/json", "Square-Version": "2024-06-04" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`square ${path.split("?")[0].slice(0, 30)} ${r.status}`);
+  return await r.json();
+}
+// 予約番号が入った注文を探す（リンクの作り直し・手元のカード決済は、控えの注文と別の注文に入金される）
+async function ordersByResv(rids: string[]): Promise<Map<string, any[]>> {
+  const out = new Map<string, any[]>(rids.map((x) => [x, []]));
+  if (!rids.length) return out;
+  const locs = ((await sqJson("locations"))?.locations || []).map((l: any) => l.id).slice(0, 10);
+  if (!locs.length) throw new Error("square locations 0");
+  const start = new Date(Date.now() - 200 * 86400000).toISOString();
+  let cursor = "";
+  for (let i = 0; i < 40; i++) {
+    const d = await sqJson("orders/search", { location_ids: locs, limit: 500, ...(cursor ? { cursor } : {}), query: { filter: { date_time_filter: { created_at: { start_at: start } }, state_filter: { states: ["COMPLETED", "OPEN"] } }, sort: { sort_field: "CREATED_AT", sort_order: "DESC" } } });
+    if (!d) throw new Error("square orders/search 404");
+    for (const o of d.orders || []) {
+      const hay = [...(o.line_items || []).map((l: any) => `${l.name || ""} ${l.note || ""}`), o.reference_id || "", o.note || ""].join(" ").toUpperCase();
+      for (const rid of rids) if (hay.includes(rid.toUpperCase())) out.get(rid)!.push(o);
+    }
+    cursor = d.cursor || "";
+    if (!cursor) return out;
+  }
+  throw new Error("square orders/search too many pages"); // 全部は見られていない＝「入金なし」と言えない
+}
+async function auditPaid(write: boolean) {
+  const today = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+  const q = (cols: string) => `status=eq.paid&or=(return_date.gte.${today},lend_date.gte.${today})&select=reservation_id,amount,square_order_id,lend_date,return_date,memo${cols}&limit=1000`;
+  type Row = { store: string; reservation_id: string; amount: number; square_order_id: string | null; lend_date: string; return_date: string | null; memo: string | null; local_paid_at?: string | null };
+  const rows: Row[] = [];
+  const err: string[] = [];
+  const load = async (store: string, u: string, k: string, path: string) => {
+    const r = await fetch(`${u}/rest/v1/${path}`, { headers: { apikey: k, Authorization: `Bearer ${k}` } });
+    if (!r.ok) { err.push(`${store} ${r.status}`); return []; }
+    return ((await r.json()) as any[]).map((x) => ({ ...x, store }));
+  };
+  rows.push(...await load("札幌", SB_URL, SB_KEY, `jalan_payments?${q("")}`));
+  rows.push(...await load("那覇", SB_URL, SB_KEY, `nha_jalan_payments?${q(",local_paid_at")}`));
+  if (BT_URL && BT_KEY) {
+    const bt = await load("高松", BT_URL, BT_KEY, `bt_jalan_payments?${q("")}`);
+    // BUDDICA の予約は集金の口座が別なので見ない
+    const ids = bt.map((x) => `"${String(x.reservation_id).replace(/"/g, "")}"`).join(",");
+    const hdm = ids ? new Set((await load("高松", BT_URL, BT_KEY, `bt_reservations?id=in.(${encodeURIComponent(ids)})&brand=eq.HDM&select=id`)).map((x: any) => String(x.id))) : new Set<string>();
+    rows.push(...bt.filter((x) => hdm.has(String(x.reservation_id))));
+  }
+  const target = rows.filter((x) => !x.local_paid_at && !BY_HAND.test(String(x.memo || "")));
+  const ok: Row[] = [], rest: Row[] = [], none: Row[] = [];
+  for (const x of target) {
+    try {
+      const o = x.square_order_id ? (await sqJson(`orders/${encodeURIComponent(x.square_order_id)}`))?.order : null;
+      (o && await squareOrderPaid(o, SQ) ? ok : rest).push(x);
+    } catch (e) { err.push(String((e as Error)?.message || e).slice(0, 60)); }
+  }
+  try {
+    const found = await ordersByResv(rest.map((x) => x.reservation_id));
+    for (const x of rest) {
+      try {
+        let hit = false;
+        for (const o of found.get(x.reservation_id) || []) if (await squareOrderPaid(o, SQ)) { hit = true; break; }
+        (hit ? ok : none).push(x);
+      } catch (e) { err.push(String((e as Error)?.message || e).slice(0, 60)); }
+    }
+  } catch (e) { err.push(String((e as Error)?.message || e).slice(0, 60)); }
+  if (write) {
+    const md = (d: unknown) => { const m = String(d || "").match(/^\d{4}-(\d{2})-(\d{2})/); return m ? `${+m[1]}/${+m[2]}` : ""; };
+    const items = none.map((x) => ({ ref: AUDIT_REF + x.reservation_id, src: "issue", kind: "要確認", owner: `${x.store}スタッフ`, dept: x.store, use_date: x.lend_date, amount: x.amount, options: [], raised_by: "自動確認（済みの印と入金）", status: "確認待ち",
+      merchant: `じゃらん ${x.reservation_id}（${md(x.lend_date)}〜${md(x.return_date)}）`, question: "「支払い済み」の印がありますが、Squareに入金が見つかりません。現金などで受け取っていますか。受け取っていなければ、出発前に集金が必要です" }));
+    const errItem = { ref: AUDIT_REF + "error", src: "issue", kind: "要確認", owner: "Claude", dept: "全店", use_date: today, amount: null as any, options: [], raised_by: "自動確認（済みの印と入金）", status: "確認待ち", merchant: "「支払い済み」の印と入金の自動確認", question: `Squareの照会に失敗し、確かめられない予約がありました（${[...new Set(err)].slice(0, 3).join("、")}）` };
+    const put = async (list: unknown[], dup: string) => {
+      if (!list.length) return;
+      const r = await fetch(`${SB_URL}/rest/v1/acct_review_items?on_conflict=ref`, { method: "POST", headers: { apikey: SB_KEY, Authorization: `Bearer ${SB_KEY}`, "content-type": "application/json", Prefer: `resolution=${dup},return=minimal` }, body: JSON.stringify(list) });
+      if (!r.ok) console.error("[paid-audit] insert", await r.text());
+    };
+    await put(items, "ignore-duplicates"); // 同じ予約は1回だけ載せる（答え済み・取下げの行も上書きしない）
+    await put(err.length ? [errItem] : [], "merge-duplicates"); // 失敗の知らせは、前に片付いていても出し直す
+    const done = ok.map((x) => AUDIT_REF + x.reservation_id);
+    if (!err.length) done.push(AUDIT_REF + "error");
+    const close = async (refs: string[]) => { if (refs.length) await sbPatch(SB_URL, SB_KEY, `acct_review_items?ref=in.(${refs.map((x) => encodeURIComponent(`"${x}"`)).join(",")})&status=eq.${encodeURIComponent("確認待ち")}`, { status: "入力済", applied_at: new Date().toISOString() }); };
+    for (let i = 0; i < done.length; i += 50) await close(done.slice(i, i + 50));
+  }
+  console.log(`[paid-audit] target=${target.length} ok=${ok.length} none=${none.length} err=${err.length}`);
+  return { target: target.length, ok: ok.length, none: none.map((x) => `${x.store}:${x.reservation_id}`), err: [...new Set(err)] };
+}
+
 Deno.serve(async (req) => {
   const p = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   // ★security 2026-10-23: {test:true} での素通りを廃止（cron は x-cron-secret 付き）
@@ -95,6 +185,10 @@ Deno.serve(async (req) => {
   if (fixed.length > 0 && !dry) {
     await notifySlack(`⚠️ *決済 消し込み漏れを是正（webhook見逃し検知）* ${fixed.length}件\n${fixed.slice(0, 20).join("\n")}\n→ DBをpaid化しました（誤催促を防止）。webhookの疎通を確認してください。`);
   }
+  let audit: unknown = null;
+  if (p.audit || new Date().getUTCHours() === 0) {
+    try { audit = await auditPaid(!dry); } catch (e) { console.error("[paid-audit]", String(e)); }
+  }
   console.log(`[reconcile] checked=${checked} fixed=${fixed.length} sqErr=${sqErr}${sqErr ? `(${sqLast})` : ""}`);
-  return new Response(JSON.stringify({ ok: true, checked, fixed: fixed.length, detail: fixed }), { headers: { "content-type": "application/json" } });
+  return new Response(JSON.stringify({ ok: true, checked, fixed: fixed.length, detail: fixed, audit }), { headers: { "content-type": "application/json" } });
 });
