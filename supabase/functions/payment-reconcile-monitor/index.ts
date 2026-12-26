@@ -28,14 +28,33 @@ async function sbPatch(u: string, k: string, q: string, data: unknown) {
 // 2026-10-14: Square 照会の失敗(401等)を黙って「未払い」扱いにしていた→件数と最後のstatusだけ数えて既存ログ1行に出す（判定・書込は不変）
 let sqErr = 0;
 let sqLast = "";
+// ★2026-12-26 支払い済みの判定：tender（支払いの試み）が有るだけでは済みにしない。失敗・取消・仮押さえのカードにも tender が付くため、
+//   注文が COMPLETED でなければ、tender ごとの決済が COMPLETED で、返金を引いた合計が請求額に届いた時だけ済み。確かめられない時は未払いのまま
+async function squareOrderPaid(o: any, token: string): Promise<boolean> {
+  if (!o || o.state === "CANCELED") return false;
+  if (o.state === "COMPLETED") return true;
+  const total = Number(o.total_money?.amount || 0);
+  const tenders: any[] = Array.isArray(o.tenders) ? o.tenders : [];
+  if (total <= 0 || !tenders.length) return false;
+  let got = 0;
+  for (const t of tenders) {
+    const pid = String(t?.payment_id || t?.id || "");
+    if (!pid) continue;
+    const r = await fetch(`https://connect.squareup.com/v2/payments/${encodeURIComponent(pid)}`, { headers: { Authorization: `Bearer ${token}`, "Square-Version": "2024-06-04" } });
+    if (!r.ok) throw new Error(`square payment ${r.status}`);
+    const p = (await r.json())?.payment;
+    if (p?.status === "COMPLETED") got += Number(p.total_money?.amount || 0) - Number(p.refunded_money?.amount || 0);
+  }
+  return got >= total;
+}
 async function squarePaid(orderId: string): Promise<boolean> {
   if (!SQ || !orderId) return false;
   try {
     const r = await fetch(`https://connect.squareup.com/v2/orders/${orderId}`, { headers: { Authorization: `Bearer ${SQ}`, "Square-Version": "2024-01-18" } });
     if (!r.ok) { sqErr++; sqLast = String(r.status); return false; }
     const o = (await r.json())?.order || {};
-    return o.state === "COMPLETED" || (Array.isArray(o.tenders) && o.tenders.length > 0); // tender有り=支払い済み(OPEN残りも救済)
-  } catch { sqErr++; sqLast = "fetch_error"; return false; }
+    return await squareOrderPaid(o, SQ);
+  } catch (e) { sqErr++; sqLast = String((e as Error)?.message || "fetch_error").slice(0, 60); return false; }
 }
 async function notifySlack(text: string) {
   if (!SLACK_TOKEN || !SLACK_CH) return;
